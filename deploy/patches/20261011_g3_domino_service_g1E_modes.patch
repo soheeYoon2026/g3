@@ -1,0 +1,326 @@
+Only in new: __pycache__
+diff -u orig/domino_resident_engine.py new/domino_resident_engine.py
+--- orig/domino_resident_engine.py	2026-10-10 09:35:23.920427602 +0900
++++ new/domino_resident_engine.py	2026-10-10 09:36:15.622671366 +0900
+@@ -18,8 +18,26 @@
+ from scripts.infer_domino_stl import g2_reference_area, orient
+ 
+ 
++# 2026-10-10: G1+LES 짝 학습 모델(g1_E)은 align_case_frames 좌표(면적 중심 x,y → 1.562, 0;
++# 최저점 z → −0.32)에서 학습·검증됐다. 변형끼리 비교할 때는 기준 형상의 이동량을 모든
++# 변형에 그대로 써야 한다 (변형마다 따로 맞추면 꼬리 늘이기 같은 변형이 이동으로 흡수됨).
++ALIGN_CENTROID_XY = (1.562, 0.0)
++ALIGN_GROUND_Z = -0.32
++
++
++def frame_shift(mesh) -> np.ndarray:
++    sized = mesh.compute_cell_sizes(length=False, volume=False)
++    areas = np.asarray(sized.cell_data["Area"], dtype=np.float64)
++    centres = np.asarray(mesh.cell_centers().points, dtype=np.float64)
++    centroid = (centres * areas[:, None]).sum(axis=0) / areas.sum()
++    ground = float(np.asarray(mesh.points)[:, 2].min())
++    return np.array([ALIGN_CENTROID_XY[0] - centroid[0], ALIGN_CENTROID_XY[1] - centroid[1],
++                     ALIGN_GROUND_Z - ground])
++
++
+ class ResidentDominoEngine:
+-    def __init__(self, checkpoint: Path, device: str = "cuda:0", cache_size: int = 8):
++    def __init__(self, checkpoint: Path, device: str = "cuda:0", cache_size: int = 8, align: bool = False):
++        self.align = align
+         self.device = device
+         self.cache_size = cache_size
+         snapshot = Path(snapshot_download("nvidia/domino_drivaerml", local_files_only=True))
+@@ -35,11 +53,14 @@
+         self.model.eval()
+         self.cache: OrderedDict[str, dict] = OrderedDict()
+ 
+-    def _prepare(self, stl_path: Path, flow_axis: str) -> dict:
++    def _prepare(self, stl_path: Path, flow_axis: str, shift=None) -> dict:
+         mesh = pv.read(stl_path).extract_surface().triangulate().clean()
+         if mesh.n_cells < 100 or not np.isfinite(mesh.points).all():
+             raise ValueError("invalid or too-small STL surface")
+         mesh.points = orient(np.asarray(mesh.points, dtype=np.float64), flow_axis)
++        if self.align:
++            shift = frame_shift(mesh) if shift is None else np.asarray(shift, dtype=np.float64)
++            mesh.points = np.asarray(mesh.points) + shift
+         automatic_area = g2_reference_area(mesh)
+         if not np.isfinite(automatic_area) or automatic_area <= 0:
+             raise ValueError("could not determine positive reference area")
+@@ -52,7 +73,8 @@
+             mesh.save(run / "drivaer_1.stl")
+             adapter = DrivAerMLAdapter(root=temp_dir)
+             data = self.wrapper.prepare_inputs(adapter.load_case("run_1"))["data_dict"]
+-        return {"data": data, "automatic_area": automatic_area}
++        return {"data": data, "automatic_area": automatic_area,
++                "frame_shift": None if not self.align else [float(v) for v in shift]}
+ 
+     def predict(
+         self,
+@@ -82,8 +104,8 @@
+             "preparation_seconds": preparation_seconds,
+         }
+ 
+-    def prepare(self, stl_path: Path, flow_axis: str) -> dict:
+-        return self._prepare(stl_path, flow_axis)
++    def prepare(self, stl_path: Path, flow_axis: str, shift=None) -> dict:
++        return self._prepare(stl_path, flow_axis, shift)
+ 
+     def predict_prepared(
+         self,
+diff -u orig/domino_stl_service.py new/domino_stl_service.py
+--- orig/domino_stl_service.py	2026-10-10 09:35:24.724431392 +0900
++++ new/domino_stl_service.py	2026-10-11 15:33:20.458606197 +0900
+@@ -11,6 +11,8 @@
+ import subprocess
+ import tempfile
+ import time
++import uuid
++import threading
+ import shutil
+ from datetime import datetime, timezone
+ from pathlib import Path
+@@ -38,6 +40,10 @@
+ RECOMMEND_CHECKPOINT = Path(
+     os.environ.get("G3_DOMINO_RECOMMEND_CHECKPOINT", str(CHECKPOINT))
+ )
++# 2026-10-10 g1_E (G1+LES 짝 학습): 정렬 좌표가 필요하고 절대 Cd 를 약 절반으로 본다 →
++# 추천 엔진만 정렬, 운영 모델 절대값에는 차이를 비율로 붙인다 (덧셈이면 변화량이 절반으로 보임).
++RECOMMEND_ALIGN = os.environ.get("G3_DOMINO_RECOMMEND_ALIGN", "0") == "1"
++RECOMMEND_RELATIVE = os.environ.get("G3_DOMINO_RECOMMEND_RELATIVE", "0") == "1"
+ TOKEN_FILE = Path(os.environ.get("G3_API_TOKEN_FILE", "/home/ubuntu/g3/.service-token"))
+ MAX_UPLOAD_BYTES = int(os.environ.get("G3_MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024)))
+ TIMEOUT_SECONDS = int(os.environ.get("G3_DOMINO_TIMEOUT_SECONDS", "300"))
+@@ -69,7 +75,7 @@
+     if RECOMMEND_ENGINE is None:
+         from scripts.domino_resident_engine import ResidentDominoEngine
+ 
+-        RECOMMEND_ENGINE = ResidentDominoEngine(RECOMMEND_CHECKPOINT, device="cuda:0")
++        RECOMMEND_ENGINE = ResidentDominoEngine(RECOMMEND_CHECKPOINT, device="cuda:0", align=RECOMMEND_ALIGN)
+     return RECOMMEND_ENGINE
+ 
+ 
+@@ -180,6 +186,25 @@
+     anchor_cd, anchor_cl = anchor["cd"], anchor["cl"]
+     baseline.update({"cd": anchor_cd, "cl": anchor_cl,
+                      "expert_cd": expert_cd, "expert_cl": expert_cl})
++    if RECOMMEND_RELATIVE and expert_cd > 0:
++        # 항력은 비율로 (전문가 모델의 Cd 변화율을 운영 모델 절대값에), 양력은 그대로 덧셈
++        scale = anchor_cd / expert_cd
++        for row in result.get("recommendations") or []:
++            if row.get("cd") is not None:
++                row["expert_cd"] = row["cd"]
++                row["cd"] = row["cd"] * scale
++                if row.get("delta_cd") is not None:
++                    row["expert_delta_cd"] = row["delta_cd"]
++                    row["delta_cd"] = row["delta_cd"] * scale
++            if row.get("cl") is not None:
++                row["expert_cl"] = row["cl"]
++                row["cl"] = row["cl"] + (anchor_cl - expert_cl)
++            if row.get("coarse_cd") is not None:
++                row["coarse_cd"] = row["coarse_cd"] * scale
++        result["absolute_model"] = CHECKPOINT.name
++        result["delta_model"] = RECOMMEND_CHECKPOINT.name
++        result["delta_mode"] = "relative"
++        return result
+     for row in result.get("recommendations") or []:
+         for field, offset in (("cd", anchor_cd - expert_cd), ("cl", anchor_cl - expert_cl)):
+             if row.get(field) is not None:
+@@ -377,6 +402,148 @@
+     }
+ 
+ 
++def _recommend_modes_with_resident_engine(stl_path: Path, output_dir: Path, density: float, flow_axis: str,
++                                          top: int, n_lhs: int, on_progress=None) -> dict:
++    """영역 모드 추천 (2026-10-10): 꼬리 옆·위·아래 테이퍼·연장 조합을 정렬 전문가 모델(g1_E)로 예측하고,
++    운영 모델 절대값에 항력 변화율을 곱해 붙인다 (전문가 모델은 절대 Cd 를 약 절반으로 보지만 비율은 맞다)."""
++    from scripts.recommend_domino_modes import main as recommend_modes
++
++    engine = _load_recommend_engine()
++    if not getattr(engine, "align", False):
++        raise ValueError("mode recommendation needs the aligned expert model (G3_DOMINO_RECOMMEND_ALIGN=1)")
++    result = recommend_modes(engine=engine, argv=[
++        "--stl", str(stl_path), "--checkpoint", str(RECOMMEND_CHECKPOINT), "--out", str(output_dir),
++        "--density", str(density), "--flow-axis", flow_axis, "--top", str(top), "--n-lhs", str(n_lhs),
++    ], on_progress=on_progress)
++    result["candidate_total"] = len(result["candidates"])
++    anchor = _load_resident_engine().predict(stl_path, geometry_key=f"anchor:{stl_path}", flow_axis=flow_axis,
++                                             density=density, reference_area=None)
++    base = result["baseline"]
++    base.update({"expert_cd": base["cd"], "expert_cl": base["cl"], "cd": anchor["cd"], "cl": anchor["cl"]})
++    for row in result["recommendations"]:
++        row["expert_cd"], row["expert_cl"] = row["cd"], row["cl"]
++        # 보정한 변화율이 있으면 그걸로 (화면의 Cd 와 보정 % 가 서로 맞게)
++        pct = row.get("drag_pct_calibrated", row["drag_pct"])
++        row["cd"] = anchor["cd"] * (1.0 + pct / 100.0)
++        row["cl"] = anchor["cl"] + row["delta_cl"]
++    result["absolute_model"] = CHECKPOINT.name
++    result["delta_model"] = RECOMMEND_CHECKPOINT.name
++    return result
++
++
++# ── /v1/recommend-modes — 영역 모드 추천, 비동기 잡 (2026-10-11) ───────────────────
++# 한 번에 2~3분 걸려 요청 안에서 기다리면 CloudFront(30~60 s)·gunicorn(120 s) 에서 끊긴다. /v1/recommend/optimize
++# (aox_g3 서비스) 와 같은 잡 형식: 만들면 202 + job_id, 상태는 GET. 잡 기록은 프로세스 메모리에만 있다.
++MODE_JOBS: dict[str, dict] = {}
++MODE_JOBS_LOCK = threading.Lock()
++MODE_JOB_TTL_SECONDS = 6 * 3600
++
++
++def _mode_job_get(job_id: str) -> dict | None:
++    with MODE_JOBS_LOCK:
++        job = MODE_JOBS.get(job_id)
++        return dict(job) if job else None
++
++
++def _mode_job_update(job_id: str, **fields) -> None:
++    with MODE_JOBS_LOCK:
++        job = MODE_JOBS.get(job_id)
++        if job is not None:
++            job.update(fields)
++            job["updated_at"] = time.time()
++
++
++def _mode_jobs_expire() -> None:
++    cutoff = time.time() - MODE_JOB_TTL_SECONDS
++    with MODE_JOBS_LOCK:
++        for key in [k for k, v in MODE_JOBS.items() if v.get("updated_at", 0) < cutoff]:
++            MODE_JOBS.pop(key, None)
++
++
++def _mode_result_payload(result: dict, started: float) -> dict:
++    return {
++        "model": _model_name(),
++        "device": "cuda:0",
++        "elapsed_seconds": round(time.perf_counter() - started, 3),
++        "format": result["format"],
++        "baseline": result["baseline"],
++        "modes": result["modes"],
++        "single_mode_drag_pct": result["single_mode_drag_pct"],
++        "calibration": result.get("calibration"),
++        "recommendations": [{k: v for k, v in r.items() if k != "stl"} for r in result["recommendations"]],
++        "candidate_count": len(result["candidates"]),
++        "absolute_model": result["absolute_model"],
++        "delta_model": result["delta_model"],
++        "limitations": [
++            "Region modes (tail side/top/bottom taper, tail extension) predicted by the G1+LES paired expert model; "
++            "drag direction validated on unseen GT-R mode shapes (10/10 for |change| >= 1 %). "
++            "Magnitudes are calibrated against LES with a 90 % range; on other cars they are less certain - "
++            "validate the applied shape with CFD.",
++        ] + list(result.get("cautions") or []),
++    }
++
++
++async def _run_mode_job(job_id: str, job_dir: Path, stl_path: Path, density: float, flow_axis: str,
++                        top: int, n_lhs: int) -> None:
++    started = time.perf_counter()
++
++    def progress(done: int, total: int) -> None:
++        _mode_job_update(job_id, status="running", progress={"done": done, "total": total})
++
++    try:
++        async with INFERENCE_LOCK:
++            _mode_job_update(job_id, status="running")
++            result = await run_in_threadpool(_recommend_modes_with_resident_engine, stl_path, job_dir / "modes",
++                                             density, flow_axis, top, n_lhs, progress)
++        _mode_job_update(job_id, status="succeeded", result=_mode_result_payload(result, started),
++                         progress={"done": result.get("candidate_total", 1), "total": result.get("candidate_total", 1)})
++    except Exception as exc:  # noqa: BLE001 — 잡 상태로 돌려준다
++        _mode_job_update(job_id, status="failed", error=str(exc))
++    finally:
++        shutil.rmtree(job_dir, ignore_errors=True)
++
++
++@app.post("/v1/recommend-modes", status_code=202)
++async def recommend_modes(
++    stl: UploadFile = File(...),
++    density: float = Form(1.225),
++    flow_axis: str = Form("+x"),
++    top: int = Form(3),
++    n_lhs: int = Form(16),
++    authorization: str | None = Header(default=None),
++):
++    _authorize(authorization)
++    if flow_axis not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
++        raise HTTPException(status_code=400, detail="invalid flow_axis")
++    if density <= 0 or not 1 <= top <= 5 or not 4 <= n_lhs <= 32:
++        raise HTTPException(status_code=400, detail="invalid density, top or n_lhs")
++    if not RECOMMEND_ALIGN:
++        raise HTTPException(status_code=503, detail="mode recommendation needs the aligned expert model")
++    _mode_jobs_expire()
++    job_dir = Path(tempfile.mkdtemp(prefix="aox-domino-modes-"))
++    try:
++        stl_path = await _save_upload(stl, job_dir)
++    except Exception:
++        shutil.rmtree(job_dir, ignore_errors=True)
++        raise
++    job_id = uuid.uuid4().hex
++    total = 1 + 4 + n_lhs + 2
++    with MODE_JOBS_LOCK:
++        MODE_JOBS[job_id] = {"job_id": job_id, "status": "queued", "progress": {"done": 0, "total": total},
++                             "created_at": time.time(), "updated_at": time.time(), "result": None, "error": None}
++    asyncio.create_task(_run_mode_job(job_id, job_dir, stl_path, density, flow_axis, top, n_lhs))
++    return {"job_id": job_id, "status": "queued", "progress": {"done": 0, "total": total}}
++
++
++@app.get("/v1/recommend-modes/{job_id}")
++def recommend_modes_status(job_id: str, authorization: str | None = Header(default=None)):
++    _authorize(authorization)
++    job = _mode_job_get(job_id)
++    if job is None:
++        raise HTTPException(status_code=404, detail="unknown mode recommendation job")
++    return job
++
++
+ @app.post("/v1/infer")
+ async def infer(
+     stl: UploadFile = File(...),
+diff -u orig/recommend_domino_deformations.py new/recommend_domino_deformations.py
+--- orig/recommend_domino_deformations.py	2026-10-10 09:35:24.320429488 +0900
++++ new/recommend_domino_deformations.py	2026-10-10 09:36:15.622671366 +0900
+@@ -210,9 +210,18 @@
+     started = time.perf_counter()
+     baseline_path = args.out / "baseline.stl"
+     mesh.save(baseline_path)
++    baseline_prepared = engine.prepare(baseline_path, args.flow_axis)
++    # 정렬 엔진이면 기준 형상의 이동량을 거친 면·변형 모두에 그대로 (짝 비교가 위치 이동을 안 보게)
++    frame_shift = baseline_prepared.get("frame_shift")
++
++    def _prepare(path):
++        if getattr(engine, "align", False):
++            return engine.prepare(path, args.flow_axis, shift=frame_shift)
++        return engine.prepare(path, args.flow_axis)
++
+     baseline = {
+         "label": "baseline",
+-        **engine.predict_prepared(engine.prepare(baseline_path, args.flow_axis), args.density, None),
++        **engine.predict_prepared(baseline_prepared, args.density, None),
+     }
+     coarse_baseline_mesh = (
+         mesh.decimate_pro(args.coarse_reduction, preserve_topology=True)
+@@ -221,7 +230,7 @@
+     coarse_baseline_path = args.out / "baseline.coarse.stl"
+     coarse_baseline_mesh.save(coarse_baseline_path)
+     coarse_baseline = engine.predict_prepared(
+-        engine.prepare(coarse_baseline_path, args.flow_axis), args.density, None
++        _prepare(coarse_baseline_path), args.density, None
+     )
+     rows: list[dict] = []
+ 
+@@ -261,7 +270,7 @@
+     # considers every Workbench control while keeping preprocessing affordable.
+     for row in rows:
+         coarse = engine.predict_prepared(
+-            engine.prepare(row["_coarse_path"], args.flow_axis), args.density, None
++            _prepare(row["_coarse_path"]), args.density, None
+         )
+         row["coarse_cd"] = coarse["cd"]
+         row["coarse_cl"] = coarse["cl"]
+@@ -283,7 +292,7 @@
+     # and inference. Final ranking never uses the coarse coefficient.
+     for row in shortlist:
+         prediction = engine.predict_prepared(
+-            engine.prepare(row["_path"], args.flow_axis), args.density, None
++            _prepare(row["_path"]), args.density, None
+         )
+         row.update(prediction)
+         row["delta_cd"] = row["cd"] - baseline["cd"]
