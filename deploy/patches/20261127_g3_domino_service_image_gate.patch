@@ -1,0 +1,105 @@
+--- orig/domino_stl_service.py	2026-11-27 18:24:00.811479954 +0900
++++ new/domino_stl_service.py	2026-11-27 18:24:00.813479965 +0900
+@@ -48,6 +48,17 @@
+ MAX_UPLOAD_BYTES = int(os.environ.get("G3_MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024)))
+ TIMEOUT_SECONDS = int(os.environ.get("G3_DOMINO_TIMEOUT_SECONDS", "300"))
+ INFERENCE_LOCK = asyncio.Lock()
++# 2026-11-27 image gate (aox_g3/image_gate.py, from acoustic/dino_g3/image_gate): beside the rule gate, check that the
++# upload looks like a complete car posed for flow_axis (DINOv3 pictures + pose), with no ground plate / half model.
++# Advisory only: it can turn verdict 'full_car' into 'unsure' with a reason; it never blocks inference.
++IMAGE_GATE = os.environ.get("G3_IMAGE_GATE", "1").strip().lower() not in {"0", "false", "no", "off"}
++IMAGE_GATE_DINO_DIR = os.environ.get("IMAGE_GATE_DINO_DIR", "/mnt/instance-store/models/dinov3-vitl16-pretrain-lvd1689m")
++IMAGE_GATE_DATA = Path(os.environ.get("IMAGE_GATE_DATA", str(ROOT / "var/image-gate")))
++try:                                            # big uploads use ~2-4 GB RAM each in the gates: at most this many at once
++    _GATE_SLOTS = max(1, int(os.environ.get("G3_GATE_SLOTS", "2")))
++except ValueError:
++    _GATE_SLOTS = 2
++GATE_SLOTS = asyncio.Semaphore(_GATE_SLOTS)
+ RESIDENT_ENABLED = os.environ.get("G3_DOMINO_RESIDENT", "1") != "0"
+ # 2026-10-18 mixed engine: drag from the NVIDIA DoMINO base weights (DrivAerML MAE 1.5 %), lift and performance-car
+ # drag from the LoRA v4 LES head (scripts/domino_mixed_engine.py). "resident" keeps decoder-30epoch (rollback).
+@@ -94,6 +105,56 @@
+ async def load_model_on_startup() -> None:
+     if RESIDENT_ENABLED:
+         await run_in_threadpool(_load_resident_engine)
++    if IMAGE_GATE:
++        try:  # load DINOv3 + the gate models now, not inside the first upload; logs a self-test (box -> not_car_like)
++            async with INFERENCE_LOCK:
++                await run_in_threadpool(lambda: _image_gate().warm_up())
++        except Exception:  # the gate must never stop the service
++            pass
++
++
++def _image_gate():
++    from aox_g3 import image_gate as gate
++
++    gate.DINO_DIR = IMAGE_GATE_DINO_DIR
++    gate.MODEL_PATH = str(IMAGE_GATE_DATA / "model.npz")
++    gate.POSE_PATH = str(IMAGE_GATE_DATA / "pose_model.npz")
++    return gate
++
++
++def _upload_gates(stl_path: Path, flow_axis: str):
++    """Rule gate + the CPU part of the image gate (geometry checks, pictures) from ONE trimesh load (threadpool)."""
++    import trimesh
++
++    from aox_g3.upload_gate import classify_mesh
++
++    mesh = trimesh.load(str(stl_path), force="mesh")
++    upload_gate = classify_mesh(mesh)
++    if not IMAGE_GATE:
++        return upload_gate, None
++    gate = _image_gate()
++    try:
++        geo = gate.geo_checks(mesh.vertices, mesh.faces, flow=flow_axis)
++    except Exception:  # geometry checks are optional
++        geo = None
++    try:
++        maps = gate.normal_maps(mesh.vertices, mesh.faces, flow=flow_axis)
++    except Exception as exc:  # reported as image verdict 'unknown'
++        maps = exc
++    return upload_gate, (maps, geo)
++
++
++def _image_check(upload_gate: dict, prepared) -> dict:
++    """GPU part of the image gate (car look + pose), called with INFERENCE_LOCK held.  Never raises."""
++    try:
++        gate = _image_gate()
++        maps, geo = prepared
++        image = gate.unknown(maps) if isinstance(maps, Exception) else gate.check_maps(maps, geo=geo)
++        return gate.combine(upload_gate, image, geo)
++    except Exception as exc:  # the gate must never block inference
++        out = dict(upload_gate)
++        out["reasons"] = list(out.get("reasons") or []) + [f"image check error: {type(exc).__name__}"]
++        return out
+ 
+ 
+ def _model_name() -> str:
+@@ -634,17 +695,22 @@
+             timings["decompress_seconds"] = time.perf_counter() - decompress_started
+         # Warn when the upload is not a complete car: the model's accuracy
+         # claims only hold for road cars (2026-08-26 gate work). Advisory only.
++        gate_started = time.perf_counter()
+         try:
+-            from aox_g3.upload_gate import classify_stl
+-
+-            upload_gate = await run_in_threadpool(classify_stl, str(stl_path))
+-            upload_gate.pop("path", None)
++            async with GATE_SLOTS:
++                upload_gate, prepared = await run_in_threadpool(_upload_gates, stl_path, flow_axis)
+         except Exception as exc:
+-            upload_gate = {"verdict": "unsure", "reasons": [f"gate error: {exc}"], "features": {}}
++            upload_gate, prepared = {"verdict": "unsure", "reasons": [f"gate error: {exc}"], "features": {}}, None
++        timings["upload_gate_seconds"] = time.perf_counter() - gate_started
+ 
+         try:
+             worker_started = time.perf_counter()
+             async with INFERENCE_LOCK:
++                if prepared is not None:  # DINO shares the GPU with the AI model: same lock, never both at once
++                    image_started = time.perf_counter()
++                    upload_gate = await run_in_threadpool(_image_check, upload_gate, prepared)
++                    timings["image_gate_seconds"] = time.perf_counter() - image_started
++                    worker_started = time.perf_counter()
+                 if RESIDENT_ENABLED:
+                     engine = await run_in_threadpool(_load_resident_engine)
+                     result = await run_in_threadpool(
